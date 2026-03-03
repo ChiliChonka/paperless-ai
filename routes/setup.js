@@ -21,7 +21,7 @@ const { authenticateJWT, isAuthenticated } = require('./auth.js');
 const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key';
 const customService = require('../services/customService.js');
 const config = require('../config/config.js');
-require('dotenv').config({ path: '../data/.env' });
+// dotenv local file loading removed – config comes from env vars / PostgreSQL
 
 /**
  * @swagger
@@ -1795,28 +1795,15 @@ async function saveDocumentChanges(docId, updateData, analysis, originalData) {
  */
 router.post('/api/key-regenerate', async (req, res) => {
   try {
-    const fs = require('fs');
-    const path = require('path');
-    const dotenv = require('dotenv');
-    const crypto = require('crypto');    
-    const envPath = path.join(__dirname, '../data/', '.env');
-    const envConfig = dotenv.parse(fs.readFileSync(envPath));
-    // Generiere ein neues API-Token
+    const crypto = require('crypto');
+    const configModel = require('../models/configModel');
     const apiKey = crypto.randomBytes(32).toString('hex');
-    envConfig.API_KEY = apiKey;
-
-    // Schreibe die aktualisierte .env-Datei
-    const envContent = Object.entries(envConfig)
-      .map(([key, value]) => `${key}=${value}`)
-      .join('\n');
-    fs.writeFileSync(envPath, envContent);
-
-    // Setze die Umgebungsvariable für den aktuellen Prozess
+    // Persist to PostgreSQL (shared across all pods)
+    await configModel.set('API_KEY', apiKey);
+    // Update current process env so this pod uses the new key immediately
     process.env.API_KEY = apiKey;
-
-    // Sende die Antwort zurück
     res.json({ success: apiKey });
-    console.log('API key regenerated:', apiKey);
+    console.log('API key regenerated and saved to database');
   } catch (error) {
     console.error('API key regeneration error:', error);
     res.status(500).json({ error: 'Error regenerating API key' });

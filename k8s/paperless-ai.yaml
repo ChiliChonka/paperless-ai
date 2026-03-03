@@ -1,0 +1,132 @@
+# k8s/paperless-ai.yaml
+# Paperless-AI Node.js application.
+# Horizontally scalable – increase replicas freely.
+# All state is in PostgreSQL (documents, config) and Redis (sessions, locks).
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: paperless-ai
+  namespace: paperless-ai
+spec:
+  selector:
+    app: paperless-ai
+  ports:
+    - port: 3000
+      targetPort: 3000
+      name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: paperless-ai
+  namespace: paperless-ai
+spec:
+  replicas: 2   # Scale this freely – all pods share the same PostgreSQL + Redis
+  selector:
+    matchLabels:
+      app: paperless-ai
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  template:
+    metadata:
+      labels:
+        app: paperless-ai
+    spec:
+      containers:
+        - name: paperless-ai
+          image: your-registry/paperless-ai:latest  # Replace with your image
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 3000
+          # Load all non-sensitive config from ConfigMap
+          envFrom:
+            - configMapRef:
+                name: paperless-ai-config
+          # Load sensitive values from Secret
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: DATABASE_URL
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: REDIS_URL
+            - name: JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: JWT_SECRET
+            - name: PAPERLESS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: PAPERLESS_API_TOKEN
+            - name: OPENAI_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: OPENAI_API_KEY
+            - name: API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: API_KEY
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 3000
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+---
+# Horizontal Pod Autoscaler
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: paperless-ai-hpa
+  namespace: paperless-ai
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: paperless-ai
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80

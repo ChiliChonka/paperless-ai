@@ -1,23 +1,147 @@
+# docker-compose.yml
+#
+# Multi-instance capable Paperless-AI stack.
+# All application state lives in shared services (PostgreSQL, Redis, ChromaDB)
+# so that multiple paperless-ai replicas can run without conflicts.
+#
+# Usage:
+#   cp .env.example .env   # fill in your values
+#   docker compose up -d
+#
+# To scale the web application (after initial setup):
+#   docker compose up -d --scale paperless-ai=3
+
 services:
-  paperless-ai:
-    image: clusterzx/paperless-ai
-    container_name: paperless-ai
-    network_mode: bridge
+
+  # ─── Shared databases ──────────────────────────────────────────────────────
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: paperless-ai-postgres
     restart: unless-stopped
+    environment:
+      POSTGRES_DB:       ${POSTGRES_DB:-paperlessai}
+      POSTGRES_USER:     ${POSTGRES_USER:-paperlessai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-paperlessai}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    container_name: paperless-ai-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-changeme}
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD:-changeme}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: paperless-ai-chromadb
+    restart: unless-stopped
+    environment:
+      CHROMA_SERVER_AUTHN_CREDENTIALS_FILE: ""
+      ALLOW_RESET: "true"
+    volumes:
+      - chromadb_data:/chroma/chroma
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/api/v1/heartbeat || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
+  # ─── RAG service ─────────────────────────────────────────────────────────────
+
+  rag-service:
+    build:
+      context: .
+      dockerfile: Dockerfile.rag
+    container_name: paperless-ai-rag
+    restart: unless-stopped
+    depends_on:
+      chromadb:
+        condition: service_healthy
+    environment:
+      PAPERLESS_API_URL:   ${PAPERLESS_API_URL:?PAPERLESS_API_URL is required}
+      PAPERLESS_API_TOKEN: ${PAPERLESS_API_TOKEN:?PAPERLESS_API_TOKEN is required}
+      CHROMADB_HOST:       chromadb
+      CHROMADB_PORT:       "8000"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8000/status || exit 1"]
+      interval: 30s
+      timeout: 15s
+      start_period: 120s
+      retries: 5
+
+  # ─── Paperless-AI web application ────────────────────────────────────────────
+
+  paperless-ai:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rag-service:
+        condition: service_healthy
     cap_drop:
       - ALL
     security_opt:
       - no-new-privileges=true
     environment:
-      - PUID=1000
-      - PGID=1000
-      - PAPERLESS_AI_PORT=${PAPERLESS_AI_PORT:-3000}
-      - RAG_SERVICE_URL=http://localhost:8000
-      - RAG_SERVICE_ENABLED=true
+      # Infrastructure
+      DATABASE_URL:          postgresql://${POSTGRES_USER:-paperlessai}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-paperlessai}
+      REDIS_URL:             redis://:${REDIS_PASSWORD:-changeme}@redis:6379/0
+      RAG_SERVICE_URL:       http://rag-service:8000
+      RAG_SERVICE_ENABLED:   "true"
+      # Application
+      PAPERLESS_AI_PORT:     ${PAPERLESS_AI_PORT:-3000}
+      JWT_SECRET:            ${JWT_SECRET:?JWT_SECRET is required}
+      # Paperless
+      PAPERLESS_API_URL:     ${PAPERLESS_API_URL:?PAPERLESS_API_URL is required}
+      PAPERLESS_API_TOKEN:   ${PAPERLESS_API_TOKEN:?PAPERLESS_API_TOKEN is required}
+      # AI provider (set whichever you use)
+      AI_PROVIDER:           ${AI_PROVIDER:-openai}
+      OPENAI_API_KEY:        ${OPENAI_API_KEY:-}
+      OPENAI_MODEL:          ${OPENAI_MODEL:-gpt-4o-mini}
+      OLLAMA_API_URL:        ${OLLAMA_API_URL:-}
+      OLLAMA_MODEL:          ${OLLAMA_MODEL:-llama3.2}
+      CUSTOM_BASE_URL:       ${CUSTOM_BASE_URL:-}
+      CUSTOM_API_KEY:        ${CUSTOM_API_KEY:-}
+      CUSTOM_MODEL:          ${CUSTOM_MODEL:-}
+      AZURE_API_KEY:         ${AZURE_API_KEY:-}
+      AZURE_ENDPOINT:        ${AZURE_ENDPOINT:-}
+      AZURE_DEPLOYMENT_NAME: ${AZURE_DEPLOYMENT_NAME:-}
+      AZURE_API_VERSION:     ${AZURE_API_VERSION:-2023-05-15}
+      # Processing
+      SCAN_INTERVAL:                    ${SCAN_INTERVAL:-*/30 * * * *}
+      DISABLE_AUTOMATIC_PROCESSING:     ${DISABLE_AUTOMATIC_PROCESSING:-no}
+      ADD_AI_PROCESSED_TAG:             ${ADD_AI_PROCESSED_TAG:-no}
+      AI_PROCESSED_TAG_NAME:            ${AI_PROCESSED_TAG_NAME:-ai-processed}
+      ACTIVATE_TAGGING:                 ${ACTIVATE_TAGGING:-yes}
+      ACTIVATE_TITLE:                   ${ACTIVATE_TITLE:-yes}
+      ACTIVATE_CORRESPONDENTS:          ${ACTIVATE_CORRESPONDENTS:-yes}
+      ACTIVATE_DOCUMENT_TYPE:           ${ACTIVATE_DOCUMENT_TYPE:-yes}
+      ACTIVATE_CUSTOM_FIELDS:           ${ACTIVATE_CUSTOM_FIELDS:-yes}
+      RESTRICT_TO_EXISTING_TAGS:        ${RESTRICT_TO_EXISTING_TAGS:-no}
+      RESTRICT_TO_EXISTING_CORRESPONDENTS: ${RESTRICT_TO_EXISTING_CORRESPONDENTS:-no}
+      RESTRICT_TO_EXISTING_DOCUMENT_TYPES: ${RESTRICT_TO_EXISTING_DOCUMENT_TYPES:-no}
     ports:
-      - "3000:${PAPERLESS_AI_PORT:-3000}"
-    volumes:
-      - paperless-ai_data:/app/data
+      - "${PAPERLESS_AI_PORT:-3000}:${PAPERLESS_AI_PORT:-3000}"
 
 volumes:
-  paperless-ai_data:
+  postgres_data:
+  redis_data:
+  chromadb_data:

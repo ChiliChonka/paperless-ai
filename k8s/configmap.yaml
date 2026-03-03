@@ -1,0 +1,43 @@
+# k8s/configmap.yaml
+# Non-sensitive configuration.  Sensitive values (tokens, passwords, secrets)
+# go in k8s/secret.yaml (base64-encoded) or an external secret manager.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: paperless-ai-config
+  namespace: paperless-ai
+data:
+  # Paperless-ngx
+  PAPERLESS_API_URL: "http://paperless-ngx.paperless.svc.cluster.local:8000/api"
+
+  # AI provider (choose one: openai | ollama | custom | azure)
+  AI_PROVIDER: "openai"
+  OPENAI_MODEL: "gpt-4o-mini"
+
+  # RAG service address (internal K8s service name)
+  RAG_SERVICE_URL: "http://rag-service:8000"
+  RAG_SERVICE_ENABLED: "true"
+
+  # ChromaDB address (for the RAG service pods)
+  CHROMADB_HOST: "chromadb"
+  CHROMADB_PORT: "8000"
+
+  # Scanning
+  SCAN_INTERVAL: "*/30 * * * *"
+  DISABLE_AUTOMATIC_PROCESSING: "no"
+
+  # Feature flags
+  ACTIVATE_TAGGING: "yes"
+  ACTIVATE_TITLE: "yes"
+  ACTIVATE_CORRESPONDENTS: "yes"
+  ACTIVATE_DOCUMENT_TYPE: "yes"
+  ACTIVATE_CUSTOM_FIELDS: "yes"
+  RESTRICT_TO_EXISTING_TAGS: "no"
+  RESTRICT_TO_EXISTING_CORRESPONDENTS: "no"
+  RESTRICT_TO_EXISTING_DOCUMENT_TYPES: "no"
+  ADD_AI_PROCESSED_TAG: "no"
+  AI_PROCESSED_TAG_NAME: "ai-processed"
+  USE_EXISTING_DATA: "no"
+  TOKEN_LIMIT: "128000"
+  RESPONSE_TOKENS: "1000"
+  PAPERLESS_AI_PORT: "3000"

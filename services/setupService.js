@@ -1,330 +1,206 @@
-const fs = require('fs').promises;
-const path = require('path');
+// services/setupService.js
+// Handles first-time setup and ongoing configuration validation.
+//
+// Configuration is stored in the PostgreSQL app_configuration table
+// (via configModel) so that every pod in a Kubernetes cluster reads
+// and writes the same data. There is no local .env file dependency.
+//
+// Setup flow:
+//   1. On startup, configModel.loadIntoProcessEnv() hydrates process.env
+//      from the DB (env vars from K8s Secrets/ConfigMaps win).
+//   2. isConfigured() checks whether PAPERLESS_API_URL is present and
+//      the Paperless API responds correctly.
+//   3. The setup wizard calls saveConfig() which validates, writes to DB,
+//      and sets process.env for the current process.
+
 const axios = require('axios');
 const { OpenAI } = require('openai');
-const config = require('../config/config');
 const AzureOpenAI = require('openai').AzureOpenAI;
+const configModel = require('../models/configModel');
 
 class SetupService {
   constructor() {
-    this.envPath = path.join(process.cwd(), 'data', '.env');
-    this.configured = null; // Variable to store the configuration status
+    // null = not yet determined; true/false = cached result
+    this._configured = null;
   }
+
+  // ─── Configuration persistence ───────────────────────────────────────────────
 
   async loadConfig() {
     try {
-      const envContent = await fs.readFile(this.envPath, 'utf8');
-      const config = {};
-      envContent.split('\n').forEach(line => {
-        const [key, value] = line.split('=');
-        if (key && value) {
-          config[key.trim()] = value.trim();
-        }
-      });
-      return config;
+      return await configModel.getAll();
     } catch (error) {
-      console.error('Error loading config:', error.message);
+      console.error('[SETUP] Error loading config from DB:', error.message);
       return null;
     }
   }
 
+  async saveConfig(cfg) {
+    // Validate before persisting
+    await this.validateConfig(cfg);
+
+    // Write to PostgreSQL (shared across all instances)
+    await configModel.saveAll(cfg);
+
+    // Also inject into current process.env so the running instance
+    // picks up the new config without a restart (for single-instance dev).
+    for (const [key, value] of Object.entries(cfg)) {
+      if (value !== undefined && value !== null) {
+        process.env[key] = String(value);
+      }
+    }
+
+    // Invalidate the cached configuration status
+    this._configured = null;
+    console.log('[SETUP] Configuration saved successfully');
+  }
+
+  // ─── Validation helpers ─────────────────────────────────────────────────────
+
   async validatePaperlessConfig(url, token) {
     try {
-      console.log('Validating Paperless config for:', url + '/api/documents/');
-      const response = await axios.get(`${url}/api/documents/`, {
-        headers: {
-          'Authorization': `Token ${token}`
-        }
+      const baseUrl = url.replace(/\/api\/?$/, '');
+      const response = await axios.get(`${baseUrl}/api/documents/`, {
+        headers: { Authorization: `Token ${token}` },
+        timeout: 10000,
       });
       return response.status === 200;
     } catch (error) {
-      console.error('Paperless validation error:', error.message);
+      console.error('[SETUP] Paperless validation error:', error.message);
       return false;
     }
   }
 
   async validateApiPermissions(url, token) {
-    for (const endpoint of ['correspondents', 'tags', 'documents', 'document_types', 'custom_fields', 'users']) {
+    const baseUrl = url.replace(/\/api\/?$/, '');
+    const endpoints = ['correspondents', 'tags', 'documents', 'document_types', 'custom_fields', 'users'];
+    for (const endpoint of endpoints) {
       try {
-        console.log(`Validating API permissions for ${url}/api/${endpoint}/`);
-        const response = await axios.get(`${url}/api/${endpoint}/`, {
-          headers: {
-            'Authorization': `Token ${token}`
-          }
+        const response = await axios.get(`${baseUrl}/api/${endpoint}/`, {
+          headers: { Authorization: `Token ${token}` },
+          timeout: 10000,
         });
-        console.log(`API permissions validated for ${endpoint}, ${response.status}`);
         if (response.status !== 200) {
-          console.error(`API permissions validation failed for ${endpoint}`);
-          return { success: false, message: `API permissions validation failed for endpoint '/api/${endpoint}/'` };
+          return { success: false, message: `Permission denied for /api/${endpoint}/` };
         }
       } catch (error) {
-        console.error(`API permissions validation failed for ${endpoint}:`, error.message);
-        return { success: false, message: `API permissions validation failed for endpoint '/api/${endpoint}/'` };
+        return { success: false, message: `API permission check failed for /api/${endpoint}/: ${error.message}` };
       }
     }
     return { success: true, message: 'API permissions validated successfully' };
-}
-
-
-  async validateOpenAIConfig(apiKey) {
-    if (config.CONFIGURED === false) {
-      try {
-        const openai = new OpenAI({ apiKey });
-        const response = await openai.chat.completions.create({
-          model: "gpt-4o-mini",
-          messages: [{ role: "user", content: "Test" }],
-        });
-        const now = new Date();
-        const timestamp = now.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
-        console.log(`[DEBUG] [${timestamp}] OpenAI request sent`);
-        return response.choices && response.choices.length > 0;
-      } catch (error) {
-        console.error('OpenAI validation error:', error.message);
-        return false;
-      }
-    }else{
-      return true;
-    }
   }
 
-  async validateCustomConfig(url, apiKey, model) {
-    const config = {
-      baseURL: url,
-      apiKey: apiKey,
-      model: model
-    };
-    console.log('Custom AI config:', config);
+  async validateOpenAIConfig(apiKey) {
     try {
-      const openai = new OpenAI({ 
-        apiKey: config.apiKey, 
-        baseURL: config.baseURL,
+      const openai = new OpenAI({ apiKey });
+      const response = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: 'Test' }],
       });
-      const completion = await openai.chat.completions.create({
-        messages: [{ role: "user", content: "Test" }],
-        model: config.model,
-      });
-      return completion.choices && completion.choices.length > 0;
+      return !!(response.choices && response.choices.length > 0);
     } catch (error) {
-      console.error('Custom AI validation error:', error);
+      console.error('[SETUP] OpenAI validation error:', error.message);
       return false;
     }
   }
 
-
+  async validateCustomConfig(url, apiKey, model) {
+    try {
+      const openai = new OpenAI({ apiKey, baseURL: url });
+      const completion = await openai.chat.completions.create({
+        messages: [{ role: 'user', content: 'Test' }],
+        model,
+      });
+      return !!(completion.choices && completion.choices.length > 0);
+    } catch (error) {
+      console.error('[SETUP] Custom AI validation error:', error.message);
+      return false;
+    }
+  }
 
   async validateOllamaConfig(url, model) {
     try {
       const response = await axios.post(`${url}/api/generate`, {
         model: model || 'llama3.2',
         prompt: 'Test',
-        stream: false
-      });
-      return response.data && response.data.response;
+        stream: false,
+      }, { timeout: 15000 });
+      return !!(response.data && response.data.response);
     } catch (error) {
-      console.error('Ollama validation error:', error.message);
+      console.error('[SETUP] Ollama validation error:', error.message);
       return false;
     }
   }
 
   async validateAzureConfig(apiKey, endpoint, deploymentName, apiVersion) {
-    console.log('Endpoint: ', endpoint);
-    if (config.CONFIGURED === false) {
-      try {
-        const openai = new AzureOpenAI({ apiKey: apiKey,
-                endpoint: endpoint,
-                deploymentName: deploymentName,
-                apiVersion: apiVersion });
-        const response = await openai.chat.completions.create({
-          model: deploymentName,
-          messages: [{ role: "user", content: "Test" }],
-        });
-        const now = new Date();
-        const timestamp = now.toLocaleString('de-DE', { dateStyle: 'short', timeStyle: 'short' });
-        console.log(`[DEBUG] [${timestamp}] OpenAI request sent`);
-        return response.choices && response.choices.length > 0;
-      } catch (error) {
-        console.error('OpenAI validation error:', error.message);
-        return false;
-      }
-    }else{
-      return true;
+    try {
+      const openai = new AzureOpenAI({ apiKey, endpoint, deploymentName, apiVersion });
+      const response = await openai.chat.completions.create({
+        model: deploymentName,
+        messages: [{ role: 'user', content: 'Test' }],
+      });
+      return !!(response.choices && response.choices.length > 0);
+    } catch (error) {
+      console.error('[SETUP] Azure validation error:', error.message);
+      return false;
     }
   }
 
-  async validateConfig(config) {
-    // Validate Paperless config
-    const paperlessApiUrl = config.PAPERLESS_API_URL.replace(/\/api/g, '');
-    const paperlessValid = await this.validatePaperlessConfig(
-      paperlessApiUrl,
-      config.PAPERLESS_API_TOKEN
-    );
-    
-    if (!paperlessValid) {
-      throw new Error('Invalid Paperless configuration');
+  async validateConfig(cfg) {
+    const paperlessUrl = (cfg.PAPERLESS_API_URL || '').replace(/\/api\/?$/, '');
+    const paperlessValid = await this.validatePaperlessConfig(paperlessUrl, cfg.PAPERLESS_API_TOKEN);
+    if (!paperlessValid) throw new Error('Invalid Paperless configuration');
+
+    const provider = (cfg.AI_PROVIDER || 'openai').toLowerCase();
+    if (provider === 'openai') {
+      if (!(await this.validateOpenAIConfig(cfg.OPENAI_API_KEY))) throw new Error('Invalid OpenAI configuration');
+    } else if (provider === 'ollama') {
+      if (!(await this.validateOllamaConfig(cfg.OLLAMA_API_URL || 'http://localhost:11434', cfg.OLLAMA_MODEL))) throw new Error('Invalid Ollama configuration');
+    } else if (provider === 'custom') {
+      if (!(await this.validateCustomConfig(cfg.CUSTOM_BASE_URL, cfg.CUSTOM_API_KEY, cfg.CUSTOM_MODEL))) throw new Error('Invalid Custom AI configuration');
+    } else if (provider === 'azure') {
+      if (!(await this.validateAzureConfig(cfg.AZURE_API_KEY, cfg.AZURE_ENDPOINT, cfg.AZURE_DEPLOYMENT_NAME, cfg.AZURE_API_VERSION))) throw new Error('Invalid Azure configuration');
     }
-
-    // Validate AI provider config
-    const aiProvider = config.AI_PROVIDER || 'openai';
-
-    console.log('AI provider:', aiProvider);
-    
-    if (aiProvider === 'openai') {
-      const openaiValid = await this.validateOpenAIConfig(config.OPENAI_API_KEY);
-      if (!openaiValid) {
-        throw new Error('Invalid OpenAI configuration');
-      }
-    } else if (aiProvider === 'ollama') {
-      const ollamaValid = await this.validateOllamaConfig(
-        config.OLLAMA_API_URL || 'http://localhost:11434',
-        config.OLLAMA_MODEL
-      );
-      if (!ollamaValid) {
-        throw new Error('Invalid Ollama configuration');
-      }
-    } else if (aiProvider === 'custom') {
-      const customValid = await this.validateCustomConfig(
-        config.CUSTOM_BASE_URL,
-        config.CUSTOM_API_KEY,
-        config.CUSTOM_MODEL
-      );
-      if (!customValid) {
-        throw new Error('Invalid Custom AI configuration');
-      }
-    } else if (aiProvider === 'azure') {
-      const azureValid = await this.validateAzureConfig(
-        config.AZURE_API_KEY,
-        config.AZURE_ENDPOINT,
-        config.AZURE_DEPLOYMENT_NAME,
-        config.AZURE_API_VERSION
-      );
-      if (!azureValid) {
-        throw new Error('Invalid Azure configuration');
-      }
-    }
-
-
     return true;
   }
 
-  async saveConfig(config) {
+  // ─── Configuration status ───────────────────────────────────────────────────
+
+  // Returns true when the application is fully configured and the Paperless
+  // API is reachable. The result is cached per process lifetime (reset by
+  // saveConfig). This prevents hammering the DB / API on every request.
+  async isConfigured() {
+    if (this._configured === true) return true;
+    if (this._configured === false) return false;
+
     try {
-      // Validate the new configuration before saving
-      await this.validateConfig(config);
+      // First: is the minimum config present?
+      const url = process.env.PAPERLESS_API_URL;
+      if (!url) {
+        this._configured = false;
+        return false;
+      }
 
-      const JSON_STANDARD_PROMPT = `
-        Return the result EXCLUSIVELY as a JSON object. The Tags and Title MUST be in the language that is used in the document.:
-        
-        {
-          "title": "xxxxx",
-          "correspondent": "xxxxxxxx",
-          "tags": ["Tag1", "Tag2", "Tag3", "Tag4"],
-          "document_date": "YYYY-MM-DD",
-          "language": "en/de/es/..."
-        }`;
+      const token = process.env.PAPERLESS_API_TOKEN;
+      if (!token) {
+        this._configured = false;
+        return false;
+      }
 
-      // Ensure data directory exists
-      const dataDir = path.dirname(this.envPath);
-      await fs.mkdir(dataDir, { recursive: true });
-
-      const envContent = Object.entries(config)
-        .map(([key, value]) => {
-          if (key === "SYSTEM_PROMPT") {
-            return `${key}=\`${value}\n\``;
-          }
-          return `${key}=${value}`;
-        })
-        .join('\n');
-
-      await fs.writeFile(this.envPath, envContent);
-      
-      // Reload environment variables
-      Object.entries(config).forEach(([key, value]) => {
-        process.env[key] = value;
-      });
+      // Second: can we reach Paperless?
+      const reachable = await this.validatePaperlessConfig(url, token);
+      this._configured = reachable;
+      return reachable;
     } catch (error) {
-      console.error('Error saving config:', error.message);
-      throw error;
+      console.error('[SETUP] isConfigured check failed:', error.message);
+      this._configured = false;
+      return false;
     }
   }
 
-  async isConfigured() {
-    if (this.configured !== null) {
-      return this.configured;
-    }
-
-    const maxAttempts = 60; // 5 minutes = 300 seconds, attempting every 5 seconds = 60 attempts
-    const delayBetweenAttempts = 5000; // 5 seconds in milliseconds
-    let attempts = 0;
-
-    // First check if .env exists and if PAPERLESS_API_URL is set
-    try {
-      // Check if .env file exists
-      try {
-        await fs.access(this.envPath, fs.constants.F_OK);
-      } catch (err) {
-        console.log('No .env file found. Starting setup process...');
-        this.configured = false;
-        return false;
-      }
-
-      // Load and check for PAPERLESS_API_URL
-      const config = await this.loadConfig();
-      if (!config || !config.PAPERLESS_API_URL) {
-        console.log('PAPERLESS_API_URL not set. Starting setup process...');
-        this.configured = false;
-        return false;
-      }
-    } catch (error) {
-      console.error('Error checking initial configuration:', error.message);
-      this.configured = false;
-      return false;
-    }
-
-    const attemptConfiguration = async () => {
-      try {
-        // Check data directory and create if needed
-        const dataDir = path.dirname(this.envPath);
-        try {
-          await fs.access(dataDir, fs.constants.F_OK);
-        } catch (err) {
-          console.log('Creating data directory...');
-          await fs.mkdir(dataDir, { recursive: true });
-        }
-
-        // Load and validate full configuration
-        const config = await this.loadConfig();
-        if (!config) {
-          throw new Error('Failed to load configuration');
-        }
-
-        await this.validateConfig(config);
-        this.configured = true;
-        return true;
-      } catch (error) {
-        console.error('Configuration attempt failed:', error.message);
-        throw error;
-      }
-    };
-
-    // Only enter retry loop if we have PAPERLESS_API_URL set
-    while (attempts < maxAttempts) {
-      try {
-        const result = await attemptConfiguration();
-        return result;
-      } catch (error) {
-        attempts++;
-        if (attempts === maxAttempts) {
-          console.error('Max configuration attempts reached. Final error:', error.message);
-          this.configured = false;
-          return false;
-        }
-        console.log(`Retrying configuration (attempt ${attempts}/${maxAttempts}) in 5 seconds...`);
-        await new Promise(resolve => setTimeout(resolve, delayBetweenAttempts));
-      }
-    }
-
-    this.configured = false;
-    return false;
+  // Resets the cached flag (useful after saveConfig or in tests).
+  resetConfiguredCache() {
+    this._configured = null;
   }
 }
 

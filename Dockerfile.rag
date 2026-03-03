@@ -1,26 +1,36 @@
-FROM python:3.10-slim
+# Dockerfile.rag – Paperless-AI RAG service (standalone Python container)
+#
+# Connects to a shared ChromaDB HTTP server for the vector index.
+# Does NOT write any local files – fully stateless.
+#
+# Required environment variables at runtime:
+#   PAPERLESS_API_URL   – e.g. http://paperless-ngx:8000/api
+#   PAPERLESS_API_TOKEN – Paperless-ngx API token
+#   CHROMADB_HOST       – ChromaDB server hostname (default: chromadb)
+#   CHROMADB_PORT       – ChromaDB server port     (default: 8000)
+
+FROM python:3.11-slim
 
 WORKDIR /app
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    build-essential \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && \
+    apt-get install -y --no-install-recommends curl build-essential && \
+    apt-get clean && \
+    rm -rf /var/lib/apt/lists/*
 
-# Copy requirements file
-COPY requirements.txt /app/
+COPY requirements.txt ./
+RUN pip install --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
 
-# Install Python dependencies
-RUN pip install --no-cache-dir -r requirements.txt
+COPY main.py ./
 
-# Copy Python code
-COPY main.py /app/
+# Non-root user
+RUN groupadd -r raguser && useradd -r -g raguser raguser
+USER raguser
 
-# Create necessary directories
-RUN mkdir -p /app/data /app/data/chromadb
-
-# Expose port for FastAPI
 EXPOSE 8000
 
-# Run the application with auto-initialization
+HEALTHCHECK --interval=30s --timeout=15s --start-period=60s --retries=3 \
+    CMD curl -f http://localhost:8000/status || exit 1
+
 CMD ["python", "main.py", "--host", "0.0.0.0", "--port", "8000", "--initialize"]

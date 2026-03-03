@@ -1,0 +1,16 @@
+# k8s/kustomization.yaml
+# Apply all manifests in order with:
+#   kubectl apply -k k8s/
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: paperless-ai
+resources:
+  - namespace.yaml
+  - secret.yaml
+  - configmap.yaml
+  - postgresql.yaml
+  - redis.yaml
+  - chromadb.yaml
+  - rag-service.yaml
+  - paperless-ai.yaml
+  - ingress.yaml

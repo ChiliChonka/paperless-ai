@@ -1,0 +1,79 @@
+# k8s/rag-service.yaml
+# Paperless-AI RAG service (Python FastAPI).
+# Connects to the shared ChromaDB server for its vector index.
+# Can be scaled independently of the Node.js app pods.
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: rag-service
+  namespace: paperless-ai
+spec:
+  selector:
+    app: rag-service
+  ports:
+    - port: 8000
+      name: http
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: rag-service
+  namespace: paperless-ai
+spec:
+  replicas: 1   # Usually 1 is enough; scale if search latency is high
+  selector:
+    matchLabels:
+      app: rag-service
+  template:
+    metadata:
+      labels:
+        app: rag-service
+    spec:
+      containers:
+        - name: rag-service
+          image: your-registry/paperless-ai-rag:latest  # Replace with your image
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8000
+          env:
+            - name: PAPERLESS_API_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: paperless-ai-config
+                  key: PAPERLESS_API_URL
+            - name: PAPERLESS_API_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: paperless-ai-secret
+                  key: PAPERLESS_API_TOKEN
+            - name: CHROMADB_HOST
+              valueFrom:
+                configMapKeyRef:
+                  name: paperless-ai-config
+                  key: CHROMADB_HOST
+            - name: CHROMADB_PORT
+              valueFrom:
+                configMapKeyRef:
+                  name: paperless-ai-config
+                  key: CHROMADB_PORT
+          readinessProbe:
+            httpGet:
+              path: /status
+              port: 8000
+            initialDelaySeconds: 60
+            periodSeconds: 15
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /status
+              port: 8000
+            initialDelaySeconds: 120
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: "500m"
+              memory: "1Gi"
+            limits:
+              cpu: "2000m"
+              memory: "4Gi"
